@@ -1,0 +1,91 @@
+rules_version = '2';
+
+// =============================================================================
+//  Reglas de seguridad de Cloud Firestore
+// =============================================================================
+// Firestore se consulta DIRECTAMENTE desde el navegador, sin un servidor
+// propio en medio. Por eso estas reglas son la verdadera "capa de seguridad":
+// se ejecutan en los servidores de Google y nadie puede saltárselas, aunque
+// modifique el código JavaScript de la página.
+//
+// Cómo publicarlas:
+//   Consola de Firebase -> Firestore Database -> Reglas -> pegar -> Publicar
+//   (o con la CLI: `firebase deploy --only firestore:rules`)
+// =============================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Funciones auxiliares ----------
+
+    // ¿Hay un usuario con sesión iniciada?
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // ¿El usuario actual tiene rol "admin" en su documento users/{uid}?
+    function isAdmin() {
+      return isSignedIn()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Valida la forma del producto que se intenta guardar.
+    function isValidProduct(data) {
+      return data.name is string && data.name.size() >= 3
+        && data.description is string
+        && data.price is number && data.price > 0
+        && data.stock is int && data.stock >= 0
+        && data.category is string && data.category.size() > 0
+        && data.imageUrl is string;
+    }
+
+    // ---------- Colección: products ----------
+    match /products/{productId} {
+      // Cualquiera (incluso sin sesión) puede VER el catálogo.
+      allow read: if true;
+      // Solo los administradores pueden crear, editar o eliminar.
+      allow create, update: if isAdmin() && isValidProduct(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Colección: users ----------
+    match /users/{userId} {
+      // Cada usuario lee su propio perfil; el admin puede leer todos.
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+
+      // Al registrarse, el usuario crea SU documento y SIEMPRE como "cliente".
+      // (Nadie puede auto-asignarse el rol "admin".)
+      allow create: if isSignedIn()
+        && request.auth.uid == userId
+        && request.resource.data.role == 'cliente';
+
+      // Puede actualizar su perfil, pero NO cambiar su rol.
+      allow update: if isSignedIn()
+        && request.auth.uid == userId
+        && request.resource.data.role == resource.data.role;
+
+      // Los perfiles no se eliminan desde la app.
+      allow delete: if false;
+
+      // ---------- Subcolección: users/{userId}/cart ----------
+      // El carrito es privado: solo su dueño puede verlo y modificarlo.
+      match /cart/{productId} {
+        allow read, delete: if isSignedIn() && request.auth.uid == userId;
+        allow create, update: if isSignedIn()
+          && request.auth.uid == userId
+          && isValidCartItem(productId);
+      }
+    }
+
+    // Valida un producto del carrito. Además de los tipos, comprueba EN EL
+    // SERVIDOR que no se pidan más unidades de las que hay en inventario
+    // (se permite bajar la cantidad aunque el stock haya disminuido).
+    function isValidCartItem(productId) {
+      let data = request.resource.data;
+      let product = get(/databases/$(database)/documents/products/$(productId)).data;
+      return data.productId == productId
+        && data.quantity is int && data.quantity >= 1
+        && (data.quantity <= product.stock
+            || (resource != null && data.quantity < resource.data.quantity));
+    }
+  }
+}
